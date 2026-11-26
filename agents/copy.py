@@ -8,7 +8,7 @@ import re
 
 import fields
 from agents.base import Agent
-from agents.executor import open_count, reentry_skip_reason
+from agents.executor import open_count, reentry_skip_reason, rug_ban_reason
 from notifier import buy_button
 from onchain import WalletWatcher, wallet_flows
 from sources import FetchError
@@ -201,6 +201,11 @@ class Copy(Agent):
         blocked = reentry_skip_reason(self.db, mint, now, self.db.get("executor.reentry_cooldown_min", 60))
         if blocked:
             self.decide(mint, "skip", f"kopya: {tag} {qtxt} aldı → {blocked}")
+            return
+        banned = rug_ban_reason(self.db, mint, now, self.db.get("executor.rug_ban_h", 168),
+                                self.db.get("executor.rug_ban_symbol_h", 12))
+        if banned:
+            self.decide(mint, "skip", f"kopya: {tag} {qtxt} aldı → {banned}")
             return
         pair = await self.fresh_pair(mint)
         if not pair or not pair.get("price_usd"):

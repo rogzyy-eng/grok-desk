@@ -362,3 +362,16 @@ def test_old_real_buy_is_logged_not_silent(db):
     asyncio.run(cp.on_tx(JOE, tx["transaction"]["signatures"][0], tx))
     d = db.one("SELECT * FROM decisions WHERE agent='copy' ORDER BY id DESC")
     assert d["decision"] == "skip" and "eski" in d["reason"]
+
+
+def test_copy_respects_rug_ban(db):
+    t = 1_700_000_000
+    db.insert("coins", {"mint": "OLDJ", "symbol": "TST"})
+    db.insert("positions", {"mint": "OLDJ", "status": "closed", "pnl_usd": -7, "closed_at": t - 3 * 3600,
+                            "exit_reason": "pulled", "entry_price": 1, "size_usd": 10, "qty": 0,
+                            "opened_at": t - 4 * 3600, "mode": "PAPER"})
+    db.insert("coins", {"mint": MINT, "symbol": "tst"})
+    cp, *_ = mk(db, t=t)
+    asyncio.run(cp.on_tx(LEO, SIG, tx_swap(sol=1.2, token_in=10, block_time=t - 1)))
+    assert not db.q("SELECT 1 FROM positions WHERE status='open'")
+    assert "rug yasağı" in db.one("SELECT reason FROM decisions WHERE agent='copy' ORDER BY id DESC")["reason"]

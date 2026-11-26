@@ -146,6 +146,49 @@ def reentry_skip_reason(db, mint, now, cooldown_min):
     return None
 
 
+RUG_EXITS = ("pulled", "rug_early")
+
+
+def rug_ban_reason(db, mint, now, mint_h=168, symbol_h=12):
+    """Rug ban (2026-11-26): after a 'pulled' exit (any PnL) or a LOSING 'rug_early' exit, no new entry
+    (Executor and copy) on the same mint or the same creator wallet for [executor.rug_ban_h] hours, and on the
+    same symbol (case-insensitive, trimmed; copycat relaunches like JENSEN were new mints from new creators)
+    for [executor.rug_ban_symbol_h] hours. Each 0 = off. A profitable rug_early (left early on a SOL drain while
+    in profit) does not ban. Read from the positions table, so it survives restarts. 389 PAPER trades:
+    same-symbol re-entries inside 12 h after such an exit: 4 trades, 1 win, -$11.89 (JENSEN x2, FOMO,
+    GTA 6 Coin); 36 h+ windows turned positive, so the symbol ban is short. -> Turkish reason or None."""
+    mint_h, symbol_h = float(mint_h or 0), float(symbol_h or 0)
+    longest = max(mint_h, symbol_h)
+    if longest <= 0:
+        return None
+    me = db.one("SELECT symbol, creator FROM coins WHERE mint=?", (mint,)) or {}
+    sym = _norm_sym(me.get("symbol"))
+    creator = (me.get("creator") or "").strip()
+    if creator.lower() in ("", "unknown", "none"):
+        creator = None
+    rows = db.q(
+        "SELECT p.mint, p.closed_at, p.exit_reason, p.pnl_usd, c.symbol, c.creator FROM positions p "
+        "LEFT JOIN coins c ON c.mint = p.mint "
+        "WHERE p.status='closed' AND p.closed_at IS NOT NULL AND p.closed_at > ? "
+        "AND (p.exit_reason='pulled' OR (p.exit_reason='rug_early' AND p.pnl_usd < 0)) "
+        "ORDER BY p.closed_at DESC",
+        (now - longest * 3600,),
+    )
+    label = (me.get("symbol") or db.coin_name(mint) or "coin").strip() or "coin"
+    for r in rows:
+        age_h = (now - float(r["closed_at"])) / 3600
+        how = "çekildi" if r["exit_reason"] == "pulled" else "rug erken çıkışıyla zararla kapandı"
+        ago = f"{age_h:.0f} sa önce" if age_h >= 1 else f"{int(age_h * 60)} dk önce"
+        if mint_h > 0 and age_h < mint_h:
+            if r["mint"] == mint:
+                return f"rug yasağı: bu coin {ago} {how} → girmedim"
+            if creator and (r.get("creator") or "").strip() == creator:
+                return f"rug yasağı: aynı yaratıcının coini {ago} {how} → girmedim"
+        if symbol_h > 0 and age_h < symbol_h and sym and _norm_sym(r.get("symbol")) == sym:
+            return f"rug yasağı: {label} adlı coin {ago} {how} → girmedim"
+    return None
+
+
 class Executor(Agent):
     name = "executor"
 
@@ -185,6 +228,9 @@ class Executor(Agent):
         blocked = reentry_skip_reason(self.db, mint, now, c.get("reentry_cooldown_min", 60))
         if blocked:
             return self._skip(mint, blocked)
+        banned = rug_ban_reason(self.db, mint, now, c.get("rug_ban_h", 168), c.get("rug_ban_symbol_h", 12))
+        if banned:
+            return self._skip(mint, banned)
         ref = ev.get("pair") or {}
         p1 = await self.fresh(mint)
         ok, why = self.recheck(ref, p1, c)
@@ -300,6 +346,9 @@ class Executor(Agent):
         blocked = reentry_skip_reason(self.db, mint, now, c.get("reentry_cooldown_min", 60))
         if blocked:
             return self._skip(mint, blocked)
+        banned = rug_ban_reason(self.db, mint, now, c.get("rug_ban_h", 168), c.get("rug_ban_symbol_h", 12))
+        if banned:
+            return self._skip(mint, banned)
         p1 = ev.get("pair") or await self.fresh(mint)
         if not p1 or not p1.get("price_usd"):
             return self._skip(mint, "recheck: no fresh price")
